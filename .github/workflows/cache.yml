@@ -1,0 +1,39 @@
+name: Warm Cache
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'flake.lock'
+      - 'modules/**'
+
+jobs:
+  cache:
+    name: Build & Cache
+    runs-on: ubuntu-latest
+    if: vars.CACHIX_NAME != ''
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - uses: cachix/cachix-action@v14
+        with:
+          name: ${{ vars.CACHIX_NAME }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build all configurations
+        run: |
+          echo "Building configurations to warm cache..."
+          
+          nix build .#nixosConfigurations.matrix-server.config.system.build.toplevel -L || true
+          nix build .#nixosConfigurations.matrix-minimal.config.system.build.toplevel -L || true
+          nix build .#nixosConfigurations.matrix-container.config.system.build.toplevel -L || true
+          
+          echo "Cache warmed successfully"

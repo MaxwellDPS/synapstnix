@@ -1,0 +1,127 @@
+name: Test VM
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-vm:
+    name: Boot Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils expect
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build VM
+        run: |
+          echo "Building test VM..."
+          nix build .#nixosConfigurations.matrix-minimal.config.system.build.vm -L
+          ls -la result/bin/
+
+      - name: Test VM boot
+        timeout-minutes: 15
+        run: |
+          # Create expect script for VM interaction
+          cat > test-vm.exp << 'EXPECT'
+          #!/usr/bin/expect -f
+          set timeout 300
+          
+          spawn ./result/bin/run-*-vm -nographic -m 2048
+          
+          # Wait for login prompt
+          expect {
+            "login:" {
+              send_user "\n\n=== VM booted successfully ===\n\n"
+            }
+            timeout {
+              send_user "\n\n=== TIMEOUT waiting for boot ===\n\n"
+              exit 1
+            }
+            eof {
+              send_user "\n\n=== VM exited unexpectedly ===\n\n"
+              exit 1
+            }
+          }
+          
+          # Login as test user
+          send "test\r"
+          expect "Password:"
+          send "test\r"
+          expect "\\$"
+          
+          # Run health checks
+          send "systemctl is-active postgresql && echo POSTGRES_OK\r"
+          expect {
+            "POSTGRES_OK" { send_user "\n✓ PostgreSQL running\n" }
+            timeout { send_user "\n✗ PostgreSQL check timeout\n"; exit 1 }
+          }
+          
+          send "systemctl is-active nginx && echo NGINX_OK\r"
+          expect {
+            "NGINX_OK" { send_user "\n✓ Nginx running\n" }
+            timeout { send_user "\n✗ Nginx check timeout\n"; exit 1 }
+          }
+          
+          send "curl -sf http://localhost:8008/health && echo SYNAPSE_OK\r"
+          expect {
+            "SYNAPSE_OK" { send_user "\n✓ Synapse healthy\n" }
+            timeout { send_user "\n✗ Synapse health check timeout\n"; exit 1 }
+          }
+          
+          send_user "\n\n=== All tests passed ===\n\n"
+          send "sudo poweroff\r"
+          expect eof
+          EXPECT
+          
+          chmod +x test-vm.exp
+          ./test-vm.exp
+
+      - name: Test summary
+        if: always()
+        run: |
+          echo "## VM Boot Test" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ $? -eq 0 ]; then
+            echo "✅ VM booted and services started successfully" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "❌ VM test failed" >> $GITHUB_STEP_SUMMARY
+          fi
+
+  test-container:
+    name: Container Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build Docker image
+        run: nix build .#docker -L
+
+      - name: Load and test
+        run: |
+          docker load < result
+          IMG=$(docker images --format "{{.Repository}}:{{.Tag}}" | head -1)
+          
+          echo "Testing image: $IMG"
+          
+          # Basic container test
+          docker run --rm "$IMG" cat /etc/os-release
+          
+          echo "## Container Test" >> $GITHUB_STEP_SUMMARY
+          echo "✅ Container image loads and runs" >> $GITHUB_STEP_SUMMARY

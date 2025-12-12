@@ -1,0 +1,284 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_all:
+        description: 'Build all image formats'
+        type: boolean
+        default: false
+      create_release:
+        description: 'Create a release'
+        type: boolean
+        default: false
+      version:
+        description: 'Version (e.g., v1.0.0)'
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NIX_CONFIG: |
+    experimental-features = nix-command flakes
+    accept-flake-config = true
+
+jobs:
+  # ============================================================
+  # Validate
+  # ============================================================
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      is_release: ${{ steps.version.outputs.is_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Flake check
+        run: nix flake check --all-systems
+
+      - name: Flake show
+        run: nix flake show
+
+      - name: Determine version
+        id: version
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            echo "version=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+            echo "is_release=true" >> $GITHUB_OUTPUT
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
+            echo "is_release=${{ inputs.create_release }}" >> $GITHUB_OUTPUT
+          else
+            echo "version=dev-$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+            echo "is_release=false" >> $GITHUB_OUTPUT
+          fi
+
+  # ============================================================
+  # Build Images
+  # ============================================================
+  build:
+    name: ${{ matrix.name }}
+    needs: validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: QCOW2,       format: qcow2-image,  ext: qcow2,   always: true  }
+          - { name: ISO,         format: iso,          ext: iso,     always: true  }
+          - { name: Raw,         format: raw-image,    ext: img,     always: false }
+          - { name: Docker,      format: docker,       ext: tar.gz,  always: false }
+          - { name: AWS-AMI,     format: ami,          ext: vhd,     always: false }
+          - { name: GCP,         format: gce,          ext: tar.gz,  always: false }
+          - { name: Azure,       format: azure,        ext: vhd,     always: false }
+          - { name: Proxmox-LXC, format: proxmox-lxc,  ext: tar.xz,  always: false }
+
+    steps:
+      - name: Should build?
+        id: check
+        run: |
+          if [[ "${{ matrix.always }}" == "true" ]] || \
+             [[ "${{ needs.validate.outputs.is_release }}" == "true" ]] || \
+             [[ "${{ inputs.build_all }}" == "true" ]]; then
+            echo "build=true" >> $GITHUB_OUTPUT
+          else
+            echo "build=false" >> $GITHUB_OUTPUT
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.build == 'true'
+
+      - name: Free disk space
+        if: steps.check.outputs.build == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af
+          df -h
+
+      - uses: DeterminateSystems/nix-installer-action@main
+        if: steps.check.outputs.build == 'true'
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+        if: steps.check.outputs.build == 'true'
+
+      - uses: cachix/cachix-action@v14
+        if: steps.check.outputs.build == 'true' && vars.CACHIX_NAME != ''
+        with:
+          name: ${{ vars.CACHIX_NAME }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        continue-on-error: true
+
+      - name: Build
+        if: steps.check.outputs.build == 'true'
+        run: |
+          nix build .#${{ matrix.format }} -L --out-link result
+          ls -lah result/
+
+      - name: Package artifact
+        if: steps.check.outputs.build == 'true'
+        run: |
+          mkdir -p dist
+          VERSION="${{ needs.validate.outputs.version }}"
+          NAME="matrix-nixos-${{ matrix.format }}-${VERSION}"
+          
+          # Find the actual image file
+          IMG=$(find -L result -type f \( \
+            -name "*.qcow2" -o -name "*.iso" -o -name "*.img" -o \
+            -name "*.vhd" -o -name "*.raw" -o -name "*.tar.gz" -o \
+            -name "*.tar.xz" -o -name "nixos-*.tar.gz" \
+          \) 2>/dev/null | head -1)
+          
+          if [[ -n "$IMG" && -f "$IMG" ]]; then
+            cp "$IMG" "dist/${NAME}.${{ matrix.ext }}"
+          else
+            tar -czf "dist/${NAME}.${{ matrix.ext }}" -C result .
+          fi
+          
+          cd dist && sha256sum "${NAME}.${{ matrix.ext }}" > "${NAME}.${{ matrix.ext }}.sha256"
+          ls -lah
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.build == 'true'
+        with:
+          name: ${{ matrix.format }}
+          path: dist/*
+          retention-days: 7
+          compression-level: 0
+
+  # ============================================================
+  # Push Docker Image
+  # ============================================================
+  docker-push:
+    name: Push Docker
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build & load
+        run: |
+          nix build .#docker -L
+          docker load < result
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag & push
+        run: |
+          IMG="ghcr.io/${{ github.repository_owner }}/matrix-nixos"
+          SRC=$(docker images --format "{{.Repository}}:{{.Tag}}" | head -1)
+          VER="${{ needs.validate.outputs.version }}"
+          
+          docker tag "$SRC" "$IMG:$VER"
+          docker push "$IMG:$VER"
+          
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            docker tag "$SRC" "$IMG:latest"
+            docker push "$IMG:latest"
+          fi
+
+  # ============================================================
+  # Create Release
+  # ============================================================
+  release:
+    name: Release
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    if: needs.validate.outputs.is_release == 'true'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect files
+        run: |
+          mkdir release
+          find artifacts -type f ! -name "*.sha256" -exec cp {} release/ \;
+          cd release && sha256sum * > SHA256SUMS
+          ls -lah
+
+      - name: Generate notes
+        run: |
+          VER="${{ needs.validate.outputs.version }}"
+          PREV=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          
+          cat > notes.md << 'NOTES'
+          ## Matrix NixOS ${VER}
+          
+          Production-ready Matrix Synapse homeserver as a NixOS image.
+          
+          ### Downloads
+          
+          | Format | Description |
+          |--------|-------------|
+          | QCOW2 | QEMU/KVM/Proxmox |
+          | ISO | Installation media |
+          | Raw | Direct disk write |
+          | Docker | Container image |
+          | AMI | AWS EC2 |
+          | GCE | Google Cloud |
+          | Azure | Azure VM |
+          | Proxmox-LXC | LXC container |
+          
+          ### Quick Start
+          
+          ```bash
+          # Verify download
+          sha256sum -c SHA256SUMS --ignore-missing
+          
+          # Run QCOW2 with QEMU
+          qemu-system-x86_64 -m 4G -smp 2 \
+            -drive file=matrix-nixos-qcow2-image-*.qcow2,format=qcow2 \
+            -nic user,hostfwd=tcp::443-:443
+          ```
+          
+          ### Changelog
+          
+          NOTES
+          
+          if [[ -n "$PREV" ]]; then
+            git log --pretty="- %s" "$PREV"..HEAD >> notes.md
+          else
+            git log --pretty="- %s" -15 >> notes.md
+          fi
+          
+          sed -i "s/\${VER}/$VER/g" notes.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate.outputs.version }}
+          name: ${{ needs.validate.outputs.version }}
+          body_path: notes.md
+          files: release/*
+          draft: false
+          prerelease: ${{ contains(needs.validate.outputs.version, 'rc') || contains(needs.validate.outputs.version, 'alpha') || contains(needs.validate.outputs.version, 'beta') }}

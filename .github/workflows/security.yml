@@ -1,0 +1,83 @@
+name: Security Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 0 * * 0'  # Weekly on Sunday
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  trivy:
+    name: Trivy Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy (filesystem)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: sarif
+          output: trivy-fs.sarif
+          severity: CRITICAL,HIGH
+
+      - name: Upload Trivy results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-fs.sarif
+
+  nix-audit:
+    name: Nix Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build minimal config
+        run: nix build .#nixosConfigurations.matrix-minimal.config.system.build.toplevel -L
+
+      - name: Check for known vulnerabilities
+        run: |
+          echo "## Security Audit" >> $GITHUB_STEP_SUMMARY
+          
+          # List all runtime dependencies
+          echo "### Runtime Dependencies" >> $GITHUB_STEP_SUMMARY
+          nix path-info -r ./result 2>/dev/null | wc -l | xargs -I{} echo "{} packages in closure" >> $GITHUB_STEP_SUMMARY
+          
+          # Check for any packages with known CVEs (if vulnix is available)
+          if command -v vulnix &> /dev/null; then
+            vulnix ./result >> $GITHUB_STEP_SUMMARY 2>&1 || true
+          fi
+        continue-on-error: true
+
+  codeql:
+    name: CodeQL
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: python  # For any Python scripts
+          queries: +security-extended
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:python"
