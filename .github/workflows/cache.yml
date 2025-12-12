@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     if: vars.CACHIX_NAME != ''
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Free disk space
         run: |
