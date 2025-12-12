@@ -116,7 +116,7 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@main
         if: steps.check.outputs.build == 'true'
 
-      - uses: cachix/cachix-action@v14
+      - uses: cachix/cachix-action@v16
         if: steps.check.outputs.build == 'true' && vars.CACHIX_NAME != ''
         with:
           name: ${{ vars.CACHIX_NAME }}
